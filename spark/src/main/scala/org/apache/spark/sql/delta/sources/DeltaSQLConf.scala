@@ -1860,6 +1860,16 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
       .longConf
       .createWithDefault(100)
 
+  val DELTA_SET_TRANSACTIONS_LOOKUP_WITHOUT_STATE_RECONSTRUCTION =
+    buildConf("setTransactions.lookupWithoutStateReconstruction.enabled")
+      .internal()
+      .doc("When enabled, looking up the version of an application id (idempotent writes," +
+        " streaming sinks) reads only the txn actions of the log if the SetTransactions are not" +
+        " available from the checksum or the already-computed state, instead of reconstructing" +
+        " the full snapshot state.")
+      .booleanConf
+      .createWithDefault(true)
+
   val DELTA_MAX_DOMAIN_METADATAS_IN_CRC =
     buildConf("domainMetadatasInCrc.maxAllowed")
       .internal()

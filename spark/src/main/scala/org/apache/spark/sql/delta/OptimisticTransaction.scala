@@ -1549,7 +1549,7 @@ trait OptimisticTransactionImpl extends TransactionHelper
    */
   def txnVersion(id: String): Long = {
     readTxn += id
-    snapshot.transactions.getOrElse(id, -1L)
+    snapshot.transactionVersion(id).getOrElse(-1L)
   }
 
   /**

@@ -88,6 +88,11 @@ private[delta] trait DeltaEncoders {
     Encoder[(Protocol, Metadata, Option[Long], Option[LastManifestCommit], Long)] =
       _pmtlvEncoder.get
 
+  /** Params: SetTransaction, Version */
+  private lazy val _setTransactionAndVersionEncoder = new DeltaEncoder[(SetTransaction, Long)]
+  implicit def setTransactionAndVersionEncoder: Encoder[(SetTransaction, Long)] =
+    _setTransactionAndVersionEncoder.get
+
   private lazy val _v2CheckpointActionsEncoder = new DeltaEncoder[(CheckpointMetadata, SidecarFile)]
   implicit def v2CheckpointActionsEncoder: Encoder[(CheckpointMetadata, SidecarFile)] =
     _v2CheckpointActionsEncoder.get
