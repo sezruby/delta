@@ -815,6 +815,50 @@ class Snapshot(
   }
 
   /**
+   * Returns the [[SetTransaction]]s of this snapshot read from the `txn` actions of its checkpoint
+   * and deltas alone, without a state reconstruction. They are the same as the reconstructed
+   * state's: the latest action per app id, without the expired ones (see
+   * [[InMemoryLogReplay.getTransactions]]). V2 checkpoints keep their `txn` actions in the
+   * top-level file; sidecars only hold file actions.
+   *
+   * Returns None when the checkpoint cannot be read this way (e.g. AMT checkpoints).
+   */
+  protected[delta] def setTransactionsFromTxnActions: Option[Seq[SetTransaction]] = {
+    import implicits._
+
+    val checkpointTxnsOpt: Option[Option[DataFrame]] = checkpointProvider match {
+      case provider if provider.isEmpty => Some(None)
+      case provider: FileBasedCheckpointProvider =>
+        Some(provider.topLevelFileIndex.map { index =>
+          deltaLog.loadIndex(index, txnQuerySchema)
+            .withColumn(COMMIT_VERSION_COLUMN, lit(provider.version))
+        })
+      case _ => None
+    }
+    checkpointTxnsOpt.map { checkpointTxns =>
+      recordFrameProfile("Delta", "Snapshot.setTransactionsFromTxnActions") {
+        val deltas = deltaFileIndexOpt.map(deltaLog.loadIndex(_, txnQuerySchema))
+        val txnsWithVersion = (checkpointTxns.toSeq ++ deltas).reduceOption(_.union(_)).toSeq
+          .flatMap {
+            _.where(col("txn").isNotNull)
+              .select(col("txn"), col(COMMIT_VERSION_COLUMN))
+              .as[(SetTransaction, Long)]
+              .collect()
+          }
+        // As in the log replay, the action of the latest commit wins for each app id.
+        val latestByAppId = txnsWithVersion.sortBy(_._2)
+          .foldLeft(Map.empty[String, SetTransaction]) {
+            case (latest, (txn, _)) => latest + (txn.appId -> txn)
+          }
+        val minRetentionTimestampOpt = minSetTransactionRetentionTimestamp
+        latestByAppId.values.filter { txn =>
+          minRetentionTimestampOpt.forall(ts => txn.lastUpdated.exists(_ > ts))
+        }.toSeq
+      }
+    }
+  }
+
+  /**
    * Tombstones before the [[minFileRetentionTimestamp]] timestamp will be dropped from the
    * checkpoint.
    */
@@ -852,15 +896,16 @@ class Snapshot(
     numMetadata = checksumOpt.map(_.numMetadata).getOrElse(numOfMetadata),
     numProtocol = checksumOpt.map(_.numProtocol).getOrElse(numOfProtocol),
     // Only return setTransactions and domainMetadata if they are either already present
-    // in the checksum or if they have already been computed in the current snapshot.
+    // in the checksum or if they have already been computed in the current snapshot. The
+    // setTransactions may also have been read from the txn actions alone, for txnVersion.
     setTransactions = checksumOpt.flatMap(_.setTransactions)
       .orElse {
-        Option.when(_computedStateTriggered &&
-            // Only extract it from the current snapshot if set transaction
-            // writes are enabled.
-            spark.conf.get(DeltaSQLConf.DELTA_WRITE_SET_TRANSACTIONS_IN_CRC)) {
-          setTransactions
-        }
+        // Only extract it from the current snapshot if set transaction
+        // writes are enabled.
+        Option.when(spark.conf.get(DeltaSQLConf.DELTA_WRITE_SET_TRANSACTIONS_IN_CRC)) {
+          if (_computedStateTriggered) Some(setTransactions)
+          else setTransactionsFromTxnActionsIfRead
+        }.flatten
       },
     domainMetadata = checksumOpt.flatMap(_.domainMetadata)
       .orElse(Option.when(_computedStateTriggered)(domainMetadata)),
@@ -980,6 +1025,9 @@ object Snapshot extends DeltaLogging {
    * delta-side reads so the two DataFrames can be unioned.
    */
   val pAndMQuerySchema: StructType = Action.logSchema(Set("protocol", "metaData", "commitInfo"))
+
+  /** Schema for reading only the `txn` actions of the checkpoint and deltas. */
+  val txnQuerySchema: StructType = Action.logSchema(Set("txn"))
 
   private val defaultNumSnapshotPartitions: Int = 50
 

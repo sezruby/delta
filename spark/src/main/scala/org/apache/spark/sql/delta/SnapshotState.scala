@@ -118,6 +118,44 @@ trait SnapshotStateManager extends DeltaLogging { self: Snapshot =>
   lazy val transactions: Map[String, Long] = setTransactions.map(t => t.appId -> t.version).toMap
 
   /**
+   * Returns the version of the latest [[SetTransaction]] for `appId`, if any: the same answer as
+   * [[transactions]]. When the SetTransactions are neither in the checksum (e.g. the table has
+   * more than [[DeltaSQLConf.DELTA_MAX_SET_TRANSACTIONS_IN_CRC]] of them) nor computed yet, they
+   * are read from the `txn` actions alone instead of reconstructing the state.
+   */
+  private[delta] def transactionVersion(appId: String): Option[Long] =
+    transactionsForLookup.get(appId)
+
+  private lazy val transactionsForLookup: Map[String, Long] = {
+    val txnActionsOnly = setTransactionsIfKnown.isEmpty &&
+      spark.conf.get(DeltaSQLConf.DELTA_SET_TRANSACTIONS_LOOKUP_WITHOUT_STATE_RECONSTRUCTION)
+    val fromTxnActions = if (txnActionsOnly) setTransactionsFromTxnActionsOpt else None
+    fromTxnActions match {
+      case Some(txns) =>
+        recordDeltaEvent(deltaLog, "delta.snapshot.setTransactions.viaTxnActions",
+          data = Map("numSetTransactions" -> txns.size))
+        txns.map(t => t.appId -> t.version).toMap
+      case None => transactions
+    }
+  }
+
+  /** Whether [[setTransactionsFromTxnActionsOpt]] is already computed or not. */
+  @volatile private var _setTransactionsFromTxnActionsRead: Boolean = false
+
+  private lazy val setTransactionsFromTxnActionsOpt: Option[Seq[SetTransaction]] = {
+    val txns = setTransactionsFromTxnActions
+    _setTransactionsFromTxnActionsRead = true
+    txns
+  }
+
+  /**
+   * The SetTransactions if [[transactionVersion]] already read them from the `txn` actions, so
+   * that the checksum can carry them as it would after a state reconstruction.
+   */
+  protected[delta] def setTransactionsFromTxnActionsIfRead: Option[Seq[SetTransaction]] =
+    if (_setTransactionsFromTxnActionsRead) setTransactionsFromTxnActionsOpt else None
+
+  /**
    * Compute the SnapshotState of a table. Uses the stateDF from the Snapshot to extract
    * the necessary stats.
    */
