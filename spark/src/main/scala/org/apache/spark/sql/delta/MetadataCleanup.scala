@@ -17,6 +17,7 @@
 package org.apache.spark.sql.delta
 
 import java.util.{Calendar, TimeZone}
+import java.util.concurrent.TimeUnit
 
 import scala.collection.immutable.NumericRange
 import scala.collection.mutable.ArrayBuffer
@@ -124,7 +125,9 @@ trait MetadataCleanup extends DeltaLogging {
 
       val fs = logPath.getFileSystem(newDeltaHadoopConf())
       var numDeleted = 0
-      val expiredDeltaLogs = listExpiredDeltaLogs(fileCutOffTime.getTime)
+      val checkpointThinner =
+        newCheckpointThinner(snapshotToCleanup, deltaRetentionMillisOpt, fileCutOffTime.getTime)
+      val expiredDeltaLogs = listExpiredDeltaLogs(fileCutOffTime.getTime, checkpointThinner)
       if (expiredDeltaLogs.hasNext) {
         // Trigger compatibility checkpoint creation logic only when this round of metadata cleanup
         // is going to delete any deltas/checkpoint files.
@@ -138,7 +141,10 @@ trait MetadataCleanup extends DeltaLogging {
       }
       var wasCheckpointDeleted = false
       var maxBackfilledVersionDeleted = -1L
+      var maxExpiredVersion = -1L
       expiredDeltaLogs.map(_.getPath).foreach { path =>
+        maxExpiredVersion =
+          Math.max(maxExpiredVersion, getDeltaFileChecksumOrCheckpointVersion(path))
         // recursive = false
         if (fs.delete(path, false)) {
           numDeleted += 1
@@ -166,6 +172,16 @@ trait MetadataCleanup extends DeltaLogging {
         }
       val numDeletedUnbackfilled = expiredUnbackfilledDeltaLogs.count(
         log => fs.delete(log.getPath, false))
+      checkpointThinner.foreach { thinner =>
+        // The sidecar cleanup below doesn't need to run for these checkpoints: they are newer
+        // than `fileCutOffTime`, and so are their sidecars.
+        val numThinned = thinner.checkpointFilesToDelete(maxExpiredVersion)
+          .count(file => fs.delete(file.getPath, false))
+        val formattedCutoff = new java.util.Date(thinner.maxDeletableTime).toGMTString
+        logInfo(log"[tableId=${MDC(DeltaLogKeys.TABLE_ID, truncatedUnsafeVolatileTableId)}] " +
+          log"Deleted ${MDC(DeltaLogKeys.NUM_FILES, numThinned.toLong)} checkpoint files older " +
+          log"than ${MDC(DeltaLogKeys.DATE, formattedCutoff)} that the retained commits don't need")
+      }
       if (wasCheckpointDeleted) {
         // Trigger sidecar deletion only when some checkpoints have been deleted as part of this
         // round of Metadata cleanup.
@@ -195,15 +211,189 @@ trait MetadataCleanup extends DeltaLogging {
    *  - have a checkpoint file after it
    *  - be older than `fileCutOffTime`
    */
-  private def listExpiredDeltaLogs(fileCutOffTime: Long): Iterator[FileStatus] = {
+  private def listExpiredDeltaLogs(
+      fileCutOffTime: Long,
+      checkpointThinner: Option[CheckpointThinner] = None): Iterator[FileStatus] = {
     val latestCheckpoint = readLastCheckpointFile()
     if (latestCheckpoint.isEmpty) return Iterator.empty
     val threshold = latestCheckpoint.get.version - 1L
-    val files = store.listFrom(listingPrefix(logPath, 0), newDeltaHadoopConf())
+    val listedFiles = store.listFrom(listingPrefix(logPath, 0), newDeltaHadoopConf())
       .filter(f => isCheckpointFile(f) || isDeltaFile(f) || isChecksumFile(f))
+    val files = checkpointThinner
+      .map(_.observe(listedFiles, latestCheckpoint.get.version))
+      .getOrElse(listedFiles)
 
     new BufferingLogDeletionIterator(
       files, fileCutOffTime, threshold, getDeltaFileChecksumOrCheckpointVersion)
+  }
+
+  /**
+   * Returns a [[CheckpointThinner]] when metadata cleanup should also delete checkpoints older
+   * than [[DeltaConfigs.CHECKPOINT_RETENTION_DURATION]]. History truncation with an explicit
+   * retention (`deltaRetentionMillisOpt`, used by DROP FEATURE) keeps its current behavior.
+   *
+   * @param fileCutOffTime the cutoff of this cleanup for expired log files.
+   */
+  private def newCheckpointThinner(
+      snapshotToCleanup: Snapshot,
+      deltaRetentionMillisOpt: Option[Long],
+      fileCutOffTime: Long): Option[CheckpointThinner] = {
+    if (deltaRetentionMillisOpt.isDefined ||
+        !spark.conf.get(DeltaSQLConf.METADATA_CLEANUP_CHECKPOINT_RETENTION_ENABLED)) {
+      return None
+    }
+    val metadata = unsafeVolatileSnapshot.metadata
+    // DROP FEATURE ... TRUNCATE HISTORY cleans up with its own retention. Every checkpoint after
+    // the one it keeps as its oldest is newer than its cutoff. So if only checkpoints from days
+    // before its cutoff are deleted, that checkpoint is either not deletable or the last of its
+    // day.
+    val retentionMillis = Seq(
+      DeltaConfigs.CHECKPOINT_RETENTION_DURATION,
+      DeltaConfigs.TABLE_FEATURE_DROP_TRUNCATE_HISTORY_LOG_RETENTION
+    ).map(config => DeltaConfigs.getMilliSeconds(config.fromMetaData(metadata))).max
+    Some(new CheckpointThinner(
+      // A concurrent cleanup may list the log before this one deletes anything, and keep a
+      // checkpoint as its oldest one: the one right after the last commit before its cutoff, or
+      // an older one. Its cutoff is less than two days after this cutoff (the cutoffs are
+      // truncated to the day, and the clocks differ by less than a day), so that checkpoint is at
+      // or before the first commit modified two days after this cutoff.
+      protectedUntilTime = fileCutOffTime + TimeUnit.DAYS.toMillis(2),
+      maxDeletableTime = truncateDate(clock.getTimeMillis() - retentionMillis, DAY).getTimeInMillis,
+      minDeletableVersion =
+        CheckpointProtectionTableFeature.getCheckpointProtectionVersion(snapshotToCleanup)))
+  }
+
+  /**
+   * Collects the checkpoint files from the listing that [[cleanUpExpiredLogs]] reads, and
+   * picks the ones to delete with [[checkpointFilesToThin]] once the expired logs are deleted.
+   * Reusing that listing avoids listing the log directory a second time. The listing already
+   * holds all the file statuses in memory, so this only adds references to them.
+   *
+   * @param protectedUntilTime checkpoints at or before the first commit modified at or after
+   *                           this time are kept.
+   * @param maxDeletableTime checkpoints modified at or after this time are kept.
+   * @param minDeletableVersion checkpoints before this version are kept, as required by
+   *                            [[CheckpointProtectionTableFeature]].
+   */
+  protected class CheckpointThinner(
+      protectedUntilTime: Long,
+      val maxDeletableTime: Long,
+      minDeletableVersion: Long) {
+    private val listedCheckpoints = ArrayBuffer.empty[FileStatus]
+    private val missingCommits = ArrayBuffer.empty[(Long, Long)]
+    private var lastCommitVersion = -1L
+    private var firstUnprotectedCommitVersion: Option[Long] = None
+    private var listing: Iterator[FileStatus] = Iterator.empty
+    private var latestCheckpointVersion = -1L
+
+    /**
+     * Returns `files` unchanged, recording the checkpoint files and the missing commits as they
+     * are read.
+     */
+    def observe(
+        files: Iterator[FileStatus],
+        latestCheckpointVersion: Long): Iterator[FileStatus] = {
+      this.latestCheckpointVersion = latestCheckpointVersion
+      listing = files.map { file =>
+        if (isCheckpointFile(file)) {
+          listedCheckpoints += file
+        } else if (isDeltaFile(file)) {
+          val version = deltaVersion(file)
+          if (version > lastCommitVersion + 1) {
+            missingCommits += ((lastCommitVersion + 1, version - 1))
+          }
+          lastCommitVersion = version
+          if (firstUnprotectedCommitVersion.isEmpty &&
+              file.getModificationTime >= protectedUntilTime) {
+            firstUnprotectedCommitVersion = Some(version)
+          }
+        }
+        file
+      }
+      listing
+    }
+
+    /**
+     * Returns the checkpoint files to delete.
+     *
+     * @param maxExpiredVersion the highest version among the expired log files, or -1. Files at
+     *                          or below it were already handed out for deletion.
+     */
+    def checkpointFilesToDelete(maxExpiredVersion: Long): Seq[FileStatus] = {
+      // The expired-log iterator stops at the first checkpoint that ends a non-expired range.
+      // Read the rest of the listing up to the first commit that is newer than
+      // `maxDeletableTime`; checkpoints after that commit are newer too.
+      listing.takeWhile(f => !(isDeltaFile(f) && f.getModificationTime > maxDeletableTime))
+        .foreach(_ => ())
+      val deletedCommits = if (maxExpiredVersion >= 0) Seq((0L, maxExpiredVersion)) else Nil
+      checkpointFilesToThin(
+        listedCheckpoints.filter(f => getFileVersion(f.getPath) > maxExpiredVersion).toSeq,
+        missingCommits = deletedCommits ++ missingCommits,
+        maxDeletableTime,
+        minDeletableVersion = firstUnprotectedCommitVersion
+          .map(version => Math.max(minDeletableVersion, version + 1))
+          .getOrElse(Long.MaxValue),
+        maxDeletableVersionExclusive = latestCheckpointVersion)
+    }
+  }
+
+  /**
+   * Picks the checkpoints that can be deleted before the commits they cover expire, among the
+   * ones last modified before `maxDeletableTime` with a version in [`minDeletableVersion`,
+   * `maxDeletableVersionExclusive`).
+   *
+   * It keeps the last complete checkpoint of each UTC day (by modification time) and of each
+   * range of 1000 versions. That bounds reading an old version to replaying about a day or 2000
+   * commits, and keeps the backward search for a checkpoint to at most 2 listings. It also keeps a
+   * complete checkpoint if a commit between it and the previous kept checkpoint is missing, so
+   * every version that can be read now can still be read. It deletes the other complete
+   * checkpoints, and the versions that have no complete checkpoint, such as the parts of a failed
+   * write or delete.
+   *
+   * @param checkpointFiles the checkpoint files that remain after expired logs are deleted.
+   * @param missingCommits the inclusive ranges of commit versions that are missing.
+   * @return all the files of the checkpoint versions to delete.
+   */
+  private[delta] def checkpointFilesToThin(
+      checkpointFiles: Seq[FileStatus],
+      missingCommits: Seq[(Long, Long)],
+      maxDeletableTime: Long,
+      minDeletableVersion: Long,
+      maxDeletableVersionExclusive: Long): Seq[FileStatus] = {
+    case class CheckpointVersion(
+        version: Long,
+        files: Seq[FileStatus],
+        lastModified: Long,
+        isComplete: Boolean) {
+      def isDeletable: Boolean = lastModified < maxDeletableTime &&
+        version >= minDeletableVersion && version < maxDeletableVersionExclusive
+    }
+    val checkpoints = checkpointFiles
+      .groupBy(f => getFileVersion(f.getPath))
+      .toSeq
+      .map { case (version, files) =>
+        // Like the expired-log cleanup, don't count empty checkpoint files.
+        val nonEmptyFiles = files.filter(_.getLen > 0)
+        val isComplete = getLatestCompleteCheckpointFromList(
+          nonEmptyFiles.map(f => CheckpointInstance(f.getPath)).toArray).isDefined
+        CheckpointVersion(version, files, files.map(_.getModificationTime).max, isComplete)
+      }
+      .sortBy(_.version)
+    val (complete, incomplete) = checkpoints.partition(_.isComplete)
+
+    val dayMillis = TimeUnit.DAYS.toMillis(1)
+    val lastOfRange = (complete.groupBy(c => Math.floorDiv(c.lastModified, dayMillis)).values ++
+      complete.groupBy(_.version / 1000).values).map(_.last.version).toSet
+    def commitsPresent(fromExclusive: Long, toInclusive: Long): Boolean =
+      !missingCommits.exists { case (from, to) => from <= toInclusive && to > fromExclusive }
+    var lastKeptVersion = -1L
+    val thinned = complete.filter { checkpoint =>
+      val delete = checkpoint.isDeletable && !lastOfRange.contains(checkpoint.version) &&
+        commitsPresent(lastKeptVersion, checkpoint.version)
+      if (!delete) lastKeptVersion = checkpoint.version
+      delete
+    }
+    (thinned ++ incomplete.filter(_.isDeletable)).flatMap(_.files)
   }
 
   protected def checkpointExistsAtCleanupBoundary(deltaLog: DeltaLog, version: Long): Boolean = {
