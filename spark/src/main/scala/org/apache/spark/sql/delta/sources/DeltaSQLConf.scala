@@ -1577,6 +1577,19 @@ trait DeltaSQLConfBase extends DeltaSQLConfUtils {
         .checkValue(_ > 0, "partSize has to be positive")
         .createOptional
 
+  val METADATA_CLEANUP_CHECKPOINT_RETENTION_ENABLED =
+    buildConf("metadataCleanup.checkpointRetention.enabled")
+      .doc(
+        """When true, metadata cleanup also deletes checkpoints that are older than the table
+          |property `delta.checkpointRetentionDuration`, without waiting for them to expire with
+          |`delta.logRetentionDuration`. It keeps the last checkpoint of each UTC day and of each
+          |range of 1000 versions, the newest checkpoint, the checkpoints that the oldest retained
+          |versions need, and the checkpoints up to two days after the `delta.logRetentionDuration`
+          |cutoff, which a concurrent cleanup may need. When false, checkpoints are only deleted
+          |together with the commits they cover.""".stripMargin)
+      .booleanConf
+      .createWithDefault(true)
+
   /////////////////////////////////
   // File Materialization Tracker
   /////////////////////////////////

@@ -887,6 +887,8 @@ By default you can time travel to a Delta table up to 30 days old unless you hav
 
 Each time a checkpoint is written, Delta automatically cleans up log entries older than the retention interval. If you set this config to a large enough value, many log entries are retained. This should not impact performance as operations against the log are constant time. Operations on history are parallel but will become more expensive as the log size increases.
 
+Checkpoints older than `delta.checkpointRetentionDuration` (default `interval 2 days`) are cleaned up at the same time, except the last checkpoint of each UTC day and of each range of 1000 versions, and the checkpoints that the oldest retained versions or a concurrent cleanup need. You can still time travel to every retained version, but reading an old version can replay up to about a day of log entries.
+
 - `delta.deletedFileRetentionDuration = "interval <interval>"`: controls how long ago a file must have been deleted _before being a candidate for_ `VACUUM`. The default is `interval 7 days`.
 
   To access 30 days of historical data even if you run `VACUUM` on the Delta table, set `delta.deletedFileRetentionDuration = "interval 30 days"`. This setting may cause your storage costs to go up.

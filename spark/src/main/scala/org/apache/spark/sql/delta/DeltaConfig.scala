@@ -467,6 +467,11 @@ trait DeltaConfigsBase extends DeltaLogging {
    * The shortest duration we have to keep checkpoint files around before deleting them. Note that
    * we'll never delete the most recent checkpoint. We may keep checkpoint files beyond this
    * duration until the next calendar day.
+   *
+   * Metadata cleanup deletes older checkpoints when the SQL conf
+   * `spark.databricks.delta.metadataCleanup.checkpointRetention.enabled` is on, except the last
+   * checkpoint of each UTC day and of each range of 1000 versions, and the checkpoints that the
+   * oldest retained versions or a concurrent cleanup need.
    */
   val CHECKPOINT_RETENTION_DURATION = buildConfig[CalendarInterval](
     "checkpointRetentionDuration",
